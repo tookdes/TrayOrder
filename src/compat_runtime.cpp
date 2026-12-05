@@ -287,4 +287,13 @@ void TrayOrderCompatCleanup() {
         MH_Uninitialize();
     }
     TrayOrderSymbolCleanup();
+
+    if (g_rundownEvent) {
+        CloseHandle(g_rundownEvent);
+        g_rundownEvent = nullptr;
+    }
+    g_moduleBegin = 0;
+    g_moduleEnd = 0;
+    g_activeHookCalls.store(0, std::memory_order_release);
+    g_acceptHookCalls.store(false, std::memory_order_release);
 }
