@@ -30,6 +30,25 @@ void TrayOrderCompatDisableHooks();
 void TrayOrderCompatCleanup();
 void TrayOrderSymbolCleanup();
 
+bool TrayOrderHookEnter();
+void TrayOrderHookLeave();
+void TrayOrderRundownBegin();
+void TrayOrderRundownWait();
+
+class TrayOrderHookCallGuard {
+public:
+    TrayOrderHookCallGuard() noexcept : shouldRun_(TrayOrderHookEnter()) {}
+    ~TrayOrderHookCallGuard() { TrayOrderHookLeave(); }
+
+    TrayOrderHookCallGuard(const TrayOrderHookCallGuard&) = delete;
+    TrayOrderHookCallGuard& operator=(const TrayOrderHookCallGuard&) = delete;
+
+    bool shouldRun() const noexcept { return shouldRun_; }
+
+private:
+    bool shouldRun_;
+};
+
 namespace WindhawkUtils {
 
 struct SYMBOL_HOOK {
