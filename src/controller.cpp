@@ -97,6 +97,16 @@ void WakeTrayThread() {
         PostThreadMessageW(g_tid, WM_NULL, 0, 0);
     }
 }
+
+void WakeTaskbarProcess(DWORD pid) {
+    if (!pid) return;
+
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    DWORD ownerPid = 0;
+    if (tray && GetWindowThreadProcessId(tray, &ownerPid) && ownerPid == pid) {
+        PostMessageW(tray, WM_NULL, 0, 0);
+    }
+}
 bool ProcessAlive(DWORD pid) {
     if (!pid) return false;
     HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
@@ -304,6 +314,11 @@ void Poll() {
                 Attach();
             }
         } else {
+            // UnhookWindowsHookEx can return before the target thread has
+            // finished releasing its hook-DLL reference. Keep nudging the
+            // exact Explorer taskbar thread while we wait so an otherwise idle
+            // shell doesn't delay same-PID reload until unrelated UI activity.
+            WakeTaskbarProcess(g_unloadPid);
             Tip(L"TrayOrder - waiting for old hook DLL to unload");
         }
         return;
