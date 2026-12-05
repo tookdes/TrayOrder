@@ -20,6 +20,8 @@ UINT g_command{};
 UINT g_taskbarCreated{};
 HANDLE g_singleton{};
 std::wstring g_lastTip;
+bool g_detachPending{};
+bool g_reloadPending{};
 
 std::wstring ExePath() {
     wchar_t p[32768]{};
@@ -93,10 +95,17 @@ void WakeTrayThread() {
         PostThreadMessageW(g_tid, WM_NULL, 0, 0);
     }
 }
-void Detach(bool wait) {
+bool TargetProcessAlive() {
+    if (!g_pid) return false;
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, g_pid);
+    if (!process) return false;
+    bool alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+    CloseHandle(process);
+    return alive;
+}
+
+void FinalizeDetach() {
     if (g_hook) {
-        bool sent = Command(trayorder::Command::Shutdown);
-        if (sent && wait && g_stopped) WaitForSingleObject(g_stopped, 5000);
         UnhookWindowsHookEx(g_hook);
         g_hook = nullptr;
         WakeTrayThread();
@@ -104,6 +113,56 @@ void Detach(bool wait) {
     CloseEvents();
     g_trayWnd = nullptr;
     g_pid = g_tid = 0;
+    g_detachPending = false;
+}
+
+bool CompletePendingDetach() {
+    if (!g_hook) {
+        g_detachPending = false;
+        return true;
+    }
+
+    if (!TargetProcessAlive()) {
+        FinalizeDetach();
+        return true;
+    }
+
+    if (g_stopped && WaitForSingleObject(g_stopped, 0) == WAIT_OBJECT_0) {
+        FinalizeDetach();
+        return true;
+    }
+
+    // StopThread creation failure is reported through the existing failed
+    // event. Clear the pending state so the next poll can send Shutdown again.
+    if (g_detachPending && g_failed &&
+        WaitForSingleObject(g_failed, 0) == WAIT_OBJECT_0) {
+        ResetEvent(g_failed);
+        g_detachPending = false;
+    }
+    return false;
+}
+
+bool BeginDetach(bool wait) {
+    if (!g_hook) return true;
+    if (!TargetProcessAlive()) {
+        FinalizeDetach();
+        return true;
+    }
+
+    if (!g_detachPending) {
+        if (g_stopped) ResetEvent(g_stopped);
+        if (g_failed) ResetEvent(g_failed);
+        if (!Command(trayorder::Command::Shutdown)) {
+            return false;
+        }
+        g_detachPending = true;
+        WakeTrayThread();
+    }
+
+    if (wait && g_stopped) {
+        WaitForSingleObject(g_stopped, 5000);
+    }
+    return CompletePendingDetach();
 }
 void Tip(PCWSTR text) {
     if (!g_window || !text) return;
@@ -129,6 +188,8 @@ bool LoadDll() {
     return g_dll != nullptr;
 }
 bool Attach() {
+    if (g_hook || g_detachPending) return false;
+
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     DWORD pid = 0;
     DWORD tid = tray ? GetWindowThreadProcessId(tray, &pid) : 0;
@@ -136,8 +197,6 @@ bool Attach() {
         Tip(L"TrayOrder - waiting for Explorer");
         return false;
     }
-    if (g_hook && pid == g_pid && tid == g_tid && tray == g_trayWnd) return true;
-    Detach(false);
     if (!LoadDll()) return false;
     auto proc = reinterpret_cast<HOOKPROC>(GetProcAddress(g_dll, "TrayOrderHookProc"));
     if (!proc) return false;
@@ -161,19 +220,60 @@ bool Attach() {
     WakeTrayThread();
     return true;
 }
+bool RequestReattach(bool wait) {
+    g_reloadPending = true;
+
+    if (BeginDetach(wait)) {
+        g_reloadPending = false;
+        return Attach();
+    }
+
+    Tip(L"TrayOrder - stopping Explorer hook");
+    return false;
+}
+
 void Poll() {
+    if (g_detachPending) {
+        if (CompletePendingDetach()) {
+            if (g_reloadPending) {
+                g_reloadPending = false;
+                Attach();
+            }
+        } else if (!g_detachPending && g_reloadPending) {
+            // A stop-worker creation failure cleared the pending flag. Retry
+            // Shutdown on the next pass instead of getting stuck forever.
+            RequestReattach(false);
+        }
+        return;
+    }
+
+    if (g_reloadPending) {
+        RequestReattach(false);
+        return;
+    }
+
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     DWORD pid = 0;
     DWORD tid = tray ? GetWindowThreadProcessId(tray, &pid) : 0;
     if (!pid || !tid) {
-        if (g_hook) Detach(false);
+        if (g_hook) {
+            g_reloadPending = true;
+            BeginDetach(false);
+        }
         Tip(L"TrayOrder - waiting for Explorer");
         return;
     }
-    if (!g_hook || pid != g_pid || tid != g_tid || tray != g_trayWnd) {
+
+    if (!g_hook) {
         Attach();
         return;
     }
+
+    if (pid != g_pid || tid != g_tid || tray != g_trayWnd) {
+        RequestReattach(false);
+        return;
+    }
+
     if (g_ready && WaitForSingleObject(g_ready, 0) == WAIT_OBJECT_0) {
         bool edit = _wcsicmp(Setting(L"orderingBehavior", L"lockAll").c_str(), L"preserveManual") == 0;
         Tip(edit ? L"TrayOrder - reordering allowed" : L"TrayOrder - order locked");
@@ -273,8 +373,7 @@ void Menu() {
             break;
         }
         case M_RELOAD:
-            Detach(true);
-            Attach();
+            RequestReattach(true);
             break;
         case M_EXIT:
             DestroyWindow(g_window);
@@ -300,7 +399,22 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == WM_DESTROY) {
         KillTimer(w, 1);
-        Detach(true);
+        g_reloadPending = false;
+        BeginDetach(true);
+
+        // If shutdown needs longer than the synchronous grace period, the
+        // injected watcher will observe this controller process exiting and
+        // finish cleanup. The Explorer-side DLL is pinned, so removing the
+        // Windows hook here cannot race a module unload.
+        if (g_hook) {
+            UnhookWindowsHookEx(g_hook);
+            g_hook = nullptr;
+        }
+        CloseEvents();
+        g_trayWnd = nullptr;
+        g_pid = g_tid = 0;
+        g_detachPending = false;
+
         DeleteIcon();
         PostQuitMessage(0);
         return 0;
