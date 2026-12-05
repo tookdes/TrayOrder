@@ -2,8 +2,10 @@
 #include "interop.hpp"
 #include <minhook.h>
 #include <objbase.h>
+#include <tlhelp32.h>
 #include <atomic>
 #include <cstdarg>
+#include <cstdint>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -14,6 +16,78 @@ constexpr ULONGLONG kMaxLogBytes = 2ULL * 1024 * 1024;
 std::mutex g_hooksMutex, g_logMutex;
 std::vector<void*> g_pending, g_all;
 std::atomic<bool> g_mh{};
+std::atomic<long> g_activeHookCalls{};
+std::atomic<bool> g_acceptHookCalls{true};
+HANDLE g_rundownEvent{};
+std::uintptr_t g_moduleBegin{};
+std::uintptr_t g_moduleEnd{};
+
+bool CaptureModuleRange() {
+    HMODULE module{};
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&TrayOrderCompatInitialize),
+            &module)) {
+        return false;
+    }
+
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+        reinterpret_cast<const BYTE*>(module) + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage == 0) return false;
+
+    g_moduleBegin = reinterpret_cast<std::uintptr_t>(module);
+    g_moduleEnd = g_moduleBegin + nt->OptionalHeader.SizeOfImage;
+    return true;
+}
+
+bool AnyOtherThreadInsideModule() {
+    if (!g_moduleBegin || g_moduleEnd <= g_moduleBegin) return true;
+
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return true;
+
+    const DWORD currentPid = GetCurrentProcessId();
+    const DWORD currentTid = GetCurrentThreadId();
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    bool inside = false;
+
+    if (Thread32First(snapshot, &entry)) {
+        do {
+            if (entry.th32OwnerProcessID != currentPid || entry.th32ThreadID == currentTid) continue;
+
+            HANDLE thread = OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                FALSE,
+                entry.th32ThreadID);
+            if (!thread) continue;
+
+            DWORD suspendCount = SuspendThread(thread);
+            if (suspendCount != static_cast<DWORD>(-1)) {
+                CONTEXT context{};
+                context.ContextFlags = CONTEXT_CONTROL;
+                if (GetThreadContext(thread, &context)) {
+#if defined(_M_X64)
+                    const std::uintptr_t ip = static_cast<std::uintptr_t>(context.Rip);
+#else
+                    const std::uintptr_t ip = static_cast<std::uintptr_t>(context.Eip);
+#endif
+                    inside = ip >= g_moduleBegin && ip < g_moduleEnd;
+                }
+                ResumeThread(thread);
+            }
+            CloseHandle(thread);
+
+            if (inside) break;
+            entry.dwSize = sizeof(entry);
+        } while (Thread32Next(snapshot, &entry));
+    }
+
+    CloseHandle(snapshot);
+    return inside;
+}
 
 std::filesystem::path DataDir() {
     wchar_t p[32768]{};
@@ -129,6 +203,22 @@ BOOL Wh_ApplyHookOperations() {
 bool TrayOrderCompatInitialize() {
     std::error_code ec;
     std::filesystem::create_directories(DataDir(), ec);
+
+    if (!g_rundownEvent) {
+        g_rundownEvent = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+        if (!g_rundownEvent) {
+            Wh_Log(L"RUNDOWN: failed to create zero-active event");
+            return false;
+        }
+    }
+    if (!CaptureModuleRange()) {
+        Wh_Log(L"RUNDOWN: failed to determine hook module range");
+        return false;
+    }
+    g_activeHookCalls.store(0, std::memory_order_release);
+    g_acceptHookCalls.store(true, std::memory_order_release);
+    SetEvent(g_rundownEvent);
+
     MH_STATUS s = MH_Initialize();
     if (s != MH_OK && s != MH_ERROR_ALREADY_INITIALIZED) {
         Wh_Log(L"HOOK: initialize failed %S", MH_StatusToString(s));
@@ -137,6 +227,47 @@ bool TrayOrderCompatInitialize() {
     g_mh = true;
     return true;
 }
+bool TrayOrderHookEnter() {
+    const long previous = g_activeHookCalls.fetch_add(1, std::memory_order_acq_rel);
+    if (previous == 0 && g_rundownEvent) {
+        ResetEvent(g_rundownEvent);
+    }
+    return g_acceptHookCalls.load(std::memory_order_acquire);
+}
+
+void TrayOrderHookLeave() {
+    const long previous = g_activeHookCalls.fetch_sub(1, std::memory_order_acq_rel);
+    if (previous == 1 && g_rundownEvent) {
+        SetEvent(g_rundownEvent);
+    }
+}
+
+void TrayOrderRundownBegin() {
+    g_acceptHookCalls.store(false, std::memory_order_release);
+}
+
+void TrayOrderRundownWait() {
+    for (;;) {
+        HANDLE event = g_rundownEvent;
+        if (event) {
+            WaitForSingleObject(event, INFINITE);
+        }
+
+        if (g_activeHookCalls.load(std::memory_order_acquire) != 0) {
+            continue;
+        }
+
+        // MinHook can suspend a thread after it has branched into the detour but
+        // before the C++ guard increments the active-call counter. Seal that tiny
+        // entry/epilogue window by checking instruction pointers after detours
+        // have been disabled. No new MinHook detour can start after that point.
+        if (!AnyOtherThreadInsideModule()) {
+            break;
+        }
+        Sleep(1);
+    }
+}
+
 void TrayOrderCompatDisableHooks() {
     if (!g_mh) return;
     std::lock_guard<std::mutex> l(g_hooksMutex);
