@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <filesystem>
 #include <string>
 
@@ -22,6 +23,7 @@ HANDLE g_singleton{};
 std::wstring g_lastTip;
 bool g_detachPending{};
 bool g_reloadPending{};
+DWORD g_unloadPid{};
 
 std::wstring ExePath() {
     wchar_t p[32768]{};
@@ -95,16 +97,41 @@ void WakeTrayThread() {
         PostThreadMessageW(g_tid, WM_NULL, 0, 0);
     }
 }
-bool TargetProcessAlive() {
-    if (!g_pid) return false;
-    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, g_pid);
+bool ProcessAlive(DWORD pid) {
+    if (!pid) return false;
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (!process) return false;
     bool alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
     CloseHandle(process);
     return alive;
 }
 
+bool HookModuleLoaded(DWORD pid) {
+    if (!pid || !ProcessAlive(pid)) return false;
+
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return true;
+    }
+
+    MODULEENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    bool loaded = false;
+    if (Module32FirstW(snapshot, &entry)) {
+        do {
+            if (_wcsicmp(entry.szModule, L"TrayOrderHook.dll") == 0) {
+                loaded = true;
+                break;
+            }
+            entry.dwSize = sizeof(entry);
+        } while (Module32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return loaded;
+}
+
 void FinalizeDetach() {
+    const DWORD oldPid = g_pid;
     if (g_hook) {
         UnhookWindowsHookEx(g_hook);
         g_hook = nullptr;
@@ -114,6 +141,19 @@ void FinalizeDetach() {
     g_trayWnd = nullptr;
     g_pid = g_tid = 0;
     g_detachPending = false;
+
+    if (g_reloadPending && ProcessAlive(oldPid)) {
+        g_unloadPid = oldPid;
+    }
+}
+
+bool OldHookModuleGone() {
+    if (!g_unloadPid) return true;
+    if (!ProcessAlive(g_unloadPid) || !HookModuleLoaded(g_unloadPid)) {
+        g_unloadPid = 0;
+        return true;
+    }
+    return false;
 }
 
 bool CompletePendingDetach() {
@@ -122,7 +162,7 @@ bool CompletePendingDetach() {
         return true;
     }
 
-    if (!TargetProcessAlive()) {
+    if (!ProcessAlive(g_pid)) {
         FinalizeDetach();
         return true;
     }
@@ -144,7 +184,7 @@ bool CompletePendingDetach() {
 
 bool BeginDetach(bool wait) {
     if (!g_hook) return true;
-    if (!TargetProcessAlive()) {
+    if (!ProcessAlive(g_pid)) {
         FinalizeDetach();
         return true;
     }
@@ -188,7 +228,7 @@ bool LoadDll() {
     return g_dll != nullptr;
 }
 bool Attach() {
-    if (g_hook || g_detachPending) return false;
+    if (g_hook || g_detachPending || g_unloadPid) return false;
 
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     DWORD pid = 0;
@@ -224,8 +264,12 @@ bool RequestReattach(bool wait) {
     g_reloadPending = true;
 
     if (BeginDetach(wait)) {
-        g_reloadPending = false;
-        return Attach();
+        if (OldHookModuleGone()) {
+            g_reloadPending = false;
+            return Attach();
+        }
+        Tip(L"TrayOrder - waiting for old hook DLL to unload");
+        return false;
     }
 
     Tip(L"TrayOrder - stopping Explorer hook");
@@ -233,15 +277,29 @@ bool RequestReattach(bool wait) {
 }
 
 void Poll() {
-    if (g_detachPending) {
-        if (CompletePendingDetach()) {
+    if (g_unloadPid) {
+        if (OldHookModuleGone()) {
             if (g_reloadPending) {
                 g_reloadPending = false;
                 Attach();
             }
+        } else {
+            Tip(L"TrayOrder - waiting for old hook DLL to unload");
+        }
+        return;
+    }
+
+    if (g_detachPending) {
+        if (CompletePendingDetach()) {
+            if (g_reloadPending) {
+                if (OldHookModuleGone()) {
+                    g_reloadPending = false;
+                    Attach();
+                }
+            }
         } else if (!g_detachPending && g_reloadPending) {
             // A stop-worker creation failure cleared the pending flag. Retry
-            // Shutdown on the next pass instead of getting stuck forever.
+            // Shutdown instead of getting stuck forever.
             RequestReattach(false);
         }
         return;
@@ -414,6 +472,7 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         g_trayWnd = nullptr;
         g_pid = g_tid = 0;
         g_detachPending = false;
+        g_unloadPid = 0;
 
         DeleteIcon();
         PostQuitMessage(0);
