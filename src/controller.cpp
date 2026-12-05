@@ -210,7 +210,9 @@ bool BeginDetach(bool wait) {
     }
 
     if (wait && g_stopped) {
-        WaitForSingleObject(g_stopped, 5000);
+        HANDLE waitHandles[2]{g_stopped, g_failed};
+        DWORD waitCount = g_failed ? 2 : 1;
+        WaitForMultipleObjects(waitCount, waitHandles, FALSE, 5000);
     }
     return CompletePendingDetach();
 }
