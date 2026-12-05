@@ -143,6 +143,10 @@ void FinalizeDetach() {
         g_hook = nullptr;
         WakeTrayThread();
     }
+    if (g_reloadPending && g_dll) {
+        FreeLibrary(g_dll);
+        g_dll = nullptr;
+    }
     CloseEvents();
     g_trayWnd = nullptr;
     g_pid = g_tid = 0;
