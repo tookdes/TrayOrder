@@ -16,7 +16,7 @@ HANDLE g_watchThread{};
 HANDLE g_stopEvent{};
 HANDLE g_controllerHandle{};
 DWORD g_controllerPid{};
-bool g_modulePinned{};
+HMODULE g_self{};
 bool g_started{};
 bool g_ready{};
 bool g_stopping{};
@@ -36,21 +36,6 @@ void Signal(const std::wstring& name) {
 }
 
 bool Stop();
-
-bool PinModuleLocked() {
-    if (g_modulePinned) return true;
-
-    HMODULE module{};
-    if (!GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            reinterpret_cast<LPCWSTR>(&PinModuleLocked),
-            &module)) {
-        return false;
-    }
-
-    g_modulePinned = true;
-    return true;
-}
 
 DWORD WINAPI WatchThread(void*) {
     HANDLE handles[2]{};
@@ -142,6 +127,7 @@ DWORD WINAPI StopThread(void*) {
 
     TrayOrderCompatCleanup();
 
+    HMODULE self{};
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
         if (g_controllerHandle) {
@@ -156,12 +142,18 @@ DWORD WINAPI StopThread(void*) {
         g_started = false;
         g_watching = false;
         g_stopping = false;
+        self = g_self;
+        g_self = nullptr;
     }
 
-    // The DLL is deliberately pinned for the lifetime of explorer.exe. The
-    // controller can now remove/reinstall its WH_GETMESSAGE hook without racing
-    // a module unload, while all MinHook detours and state are already gone.
+    // At this point every MinHook detour is disabled and drained. Keep our
+    // explicit module reference until after StoppedEvent is visible; the
+    // controller then removes WH_GETMESSAGE and waits for this module to
+    // disappear from explorer.exe before attempting a same-PID reload.
     Signal(trayorder::StoppedEventName(GetCurrentProcessId()));
+    if (self) {
+        FreeLibraryAndExitThread(self, 0);
+    }
     return 0;
 }
 
@@ -264,9 +256,19 @@ void StartAttach(DWORD controllerPid) {
 
         g_controllerPid = controllerPid;
         if (!g_started) {
-            if (!PinModuleLocked()) {
-                initCreateFailed = true;
-            } else {
+            if (!g_self) {
+                HMODULE self{};
+                if (GetModuleHandleExW(
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                        reinterpret_cast<LPCWSTR>(&InitThread),
+                        &self)) {
+                    g_self = self;
+                } else {
+                    initCreateFailed = true;
+                }
+            }
+
+            if (!initCreateFailed) {
                 if (!g_stopEvent) {
                     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
                 } else {
@@ -284,6 +286,11 @@ void StartAttach(DWORD controllerPid) {
                         initCreateFailed = true;
                     }
                 }
+            }
+
+            if (initCreateFailed && g_self) {
+                FreeLibrary(g_self);
+                g_self = nullptr;
             }
         } else {
             shouldStop = StartWatchLocked();
