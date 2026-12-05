@@ -116,16 +116,22 @@ bool HookModuleLoaded(DWORD pid) {
 
     MODULEENTRY32W entry{};
     entry.dwSize = sizeof(entry);
-    bool loaded = false;
-    if (Module32FirstW(snapshot, &entry)) {
-        do {
-            if (_wcsicmp(entry.szModule, L"TrayOrderHook.dll") == 0) {
-                loaded = true;
-                break;
-            }
-            entry.dwSize = sizeof(entry);
-        } while (Module32NextW(snapshot, &entry));
+    if (!Module32FirstW(snapshot, &entry)) {
+        // Treat an incomplete module snapshot conservatively and retry on the
+        // next poll rather than racing a still-loaded old hook DLL.
+        CloseHandle(snapshot);
+        return true;
     }
+
+    bool loaded = false;
+    do {
+        if (_wcsicmp(entry.szModule, L"TrayOrderHook.dll") == 0) {
+            loaded = true;
+            break;
+        }
+        entry.dwSize = sizeof(entry);
+    } while (Module32NextW(snapshot, &entry));
+
     CloseHandle(snapshot);
     return loaded;
 }
@@ -256,7 +262,15 @@ bool Attach() {
     g_pid = pid;
     g_tid = tid;
     Tip(L"TrayOrder - loading symbols");
-    Command(trayorder::Command::Attach, static_cast<LPARAM>(GetCurrentProcessId()));
+    if (!Command(trayorder::Command::Attach, static_cast<LPARAM>(GetCurrentProcessId()))) {
+        UnhookWindowsHookEx(g_hook);
+        g_hook = nullptr;
+        CloseEvents();
+        g_trayWnd = nullptr;
+        g_pid = g_tid = 0;
+        Tip(L"TrayOrder - attach command failed");
+        return false;
+    }
     WakeTrayThread();
     return true;
 }
@@ -462,8 +476,8 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 
         // If shutdown needs longer than the synchronous grace period, the
         // injected watcher will observe this controller process exiting and
-        // finish cleanup. The Explorer-side DLL is pinned, so removing the
-        // Windows hook here cannot race a module unload.
+        // finish cleanup. Its explicit self-reference keeps the Explorer-side
+        // DLL alive until the stop worker has safely drained all detours.
         if (g_hook) {
             UnhookWindowsHookEx(g_hook);
             g_hook = nullptr;
