@@ -43,7 +43,9 @@ bool CaptureModuleRange() {
 }
 
 bool AnyOtherThreadInsideModule() {
-    if (!g_moduleBegin || g_moduleEnd <= g_moduleBegin) return true;
+    // No module range means initialization never reached the point where any
+    // detour could be enabled, or cleanup already completed.
+    if (!g_moduleBegin || g_moduleEnd <= g_moduleBegin) return false;
 
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return true;
