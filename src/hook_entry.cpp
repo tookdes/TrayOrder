@@ -60,33 +60,42 @@ DWORD WINAPI WatchThread(void*) {
     return 0;
 }
 
-// Must be called with g_stateMutex held. Returns true if caller should trigger Stop() after unlocking.
-bool StartWatchLocked() {
-    if (g_stopping || g_watching || g_controllerPid == 0) {
-        return false;
+enum class WatchStartResult {
+    Ready,
+    ControllerGone,
+    Failed,
+};
+
+// Must be called with g_stateMutex held.
+WatchStartResult StartWatchLocked() {
+    if (g_stopping || g_watching) {
+        return WatchStartResult::Ready;
+    }
+    if (g_controllerPid == 0) {
+        return WatchStartResult::Failed;
     }
     if (!g_stopEvent) {
         g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!g_stopEvent) {
-            return false;
+            return WatchStartResult::Failed;
         }
     }
 
     HANDLE proc = OpenProcess(SYNCHRONIZE, FALSE, g_controllerPid);
     if (!proc) {
-        return true;
+        return WatchStartResult::ControllerGone;
     }
 
     HANDLE t = CreateThread(nullptr, 0, WatchThread, nullptr, 0, nullptr);
     if (!t) {
         CloseHandle(proc);
-        return false;
+        return WatchStartResult::Failed;
     }
 
     g_controllerHandle = proc;
     g_watchThread = t;
     g_watching = true;
-    return false;
+    return WatchStartResult::Ready;
 }
 
 DWORD WINAPI StopThread(void*) {
@@ -212,14 +221,18 @@ DWORD WINAPI InitThread(void*) {
         TrayOrderSymbolCleanup();
         Wh_Log(L"BOOTSTRAP: standalone hook ready");
 
-        bool shouldStop = false;
+        WatchStartResult watchResult = WatchStartResult::Failed;
         {
             std::lock_guard<std::mutex> lock(g_stateMutex);
-            g_ready = true;
-            shouldStop = StartWatchLocked();
+            watchResult = StartWatchLocked();
+            g_ready = watchResult == WatchStartResult::Ready;
         }
-        Signal(trayorder::ReadyEventName(GetCurrentProcessId()));
-        if (shouldStop) {
+
+        if (watchResult == WatchStartResult::Ready) {
+            Signal(trayorder::ReadyEventName(GetCurrentProcessId()));
+        } else {
+            Wh_Log(L"BOOTSTRAP: controller watcher unavailable");
+            Signal(trayorder::FailedEventName(GetCurrentProcessId()));
             Stop();
         }
     } else {
@@ -232,13 +245,13 @@ DWORD WINAPI InitThread(void*) {
         TrayOrderRundownWait();
         TrayOrderCompatCleanup();
 
-        bool shouldStop = false;
+        WatchStartResult watchResult = WatchStartResult::Failed;
         {
             std::lock_guard<std::mutex> lock(g_stateMutex);
-            shouldStop = StartWatchLocked();
+            watchResult = StartWatchLocked();
         }
         Signal(trayorder::FailedEventName(GetCurrentProcessId()));
-        if (shouldStop) {
+        if (watchResult != WatchStartResult::Ready) {
             Stop();
         }
     }
@@ -246,7 +259,7 @@ DWORD WINAPI InitThread(void*) {
 }
 
 void StartAttach(DWORD controllerPid) {
-    bool shouldStop = false;
+    WatchStartResult watchResult = WatchStartResult::Ready;
     bool initCreateFailed = false;
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
@@ -293,14 +306,18 @@ void StartAttach(DWORD controllerPid) {
                 g_self = nullptr;
             }
         } else {
-            shouldStop = StartWatchLocked();
+            watchResult = StartWatchLocked();
         }
     }
 
     if (initCreateFailed) {
         Wh_Log(L"BOOTSTRAP: attach initialization failed error=%lu", GetLastError());
         Signal(trayorder::FailedEventName(GetCurrentProcessId()));
-    } else if (shouldStop) {
+    } else if (watchResult != WatchStartResult::Ready) {
+        if (watchResult == WatchStartResult::Failed) {
+            Wh_Log(L"BOOTSTRAP: failed to create controller watcher");
+            Signal(trayorder::FailedEventName(GetCurrentProcessId()));
+        }
         Stop();
     }
 }
