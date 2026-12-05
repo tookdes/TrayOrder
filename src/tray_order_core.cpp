@@ -3687,6 +3687,15 @@ NotificationAreaIconManager_AddVisible_Hook(
     void* pThis,
     void* iconImplementation
 ) {
+    TrayOrderHookCallGuard hookCall;
+    if (!hookCall.shouldRun()) {
+        NotificationAreaIconManager_AddVisible_Original(
+            pThis,
+            iconImplementation
+        );
+        return;
+    }
+
     const unsigned long long callNumber =
         g_visibleAddCount.fetch_add(
             1,
@@ -3759,6 +3768,14 @@ TaskbarModel_GetOverflowIcons_Hook(
     void* pThis,
     void** result
 ) {
+    TrayOrderHookCallGuard hookCall;
+    if (!hookCall.shouldRun()) {
+        return TaskbarModel_GetOverflowIcons_Original(
+            pThis,
+            result
+        );
+    }
+
     g_overflowGetterCount.fetch_add(
         1,
         std::memory_order_relaxed
@@ -3792,6 +3809,16 @@ NotificationAreaIcon2_Constructor_Hook(
     void* identityRvalueReference,
     void* settingsPairReference
 ) {
+    TrayOrderHookCallGuard hookCall;
+    if (!hookCall.shouldRun()) {
+        NotificationAreaIcon2_Constructor_Original(
+            pThis,
+            identityRvalueReference,
+            settingsPairReference
+        );
+        return;
+    }
+
     const unsigned long long callNumber =
         g_liveConstructorCount.fetch_add(
             1,
@@ -4034,6 +4061,16 @@ TaskbarModel_MoveNotificationAreaIcon_Hook(
     int location,
     unsigned int index
 ) {
+    TrayOrderHookCallGuard hookCall;
+    if (!hookCall.shouldRun()) {
+        return TaskbarModel_MoveNotificationAreaIcon_Original(
+            pThis,
+            notificationAreaIconAbi,
+            location,
+            index
+        );
+    }
+
     if (
         g_internalMoveDepth !=
         0
@@ -4998,6 +5035,24 @@ HWND WINAPI CreateWindowExW_Hook(
     HINSTANCE hInstance,
     LPVOID lpParam
 ) {
+    TrayOrderHookCallGuard hookCall;
+    if (!hookCall.shouldRun()) {
+        return CreateWindowExW_Original(
+            dwExStyle,
+            lpClassName,
+            lpWindowName,
+            dwStyle,
+            X,
+            Y,
+            nWidth,
+            nHeight,
+            hWndParent,
+            hMenu,
+            hInstance,
+            lpParam
+        );
+    }
+
     HWND hWnd =
         CreateWindowExW_Original(
             dwExStyle,
