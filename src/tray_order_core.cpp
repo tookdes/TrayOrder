@@ -3359,6 +3359,33 @@ void RestoreCanonicalRelation(
         return;
     }
 
+    const bool hasCanonicalPredecessor =
+        canonicalIndex >
+        0;
+
+    const bool hasCanonicalFollower =
+        canonicalIndex +
+            1 <
+        canonical.size();
+
+    if (
+        (
+            hasCanonicalPredecessor &&
+            !precedingFound
+        ) ||
+        (
+            hasCanonicalFollower &&
+            !followingFound
+        )
+    ) {
+        RecordRestoreObservationSkip(
+            L"incomplete-live-canonical-neighborhood",
+            targetMapping.windowsIdentity
+        );
+
+        return;
+    }
+
     if (
         precedingFound &&
         followingFound &&

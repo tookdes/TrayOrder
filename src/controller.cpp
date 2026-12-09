@@ -234,7 +234,7 @@ void Tip(PCWSTR text) {
     n.hWnd = g_window;
     n.uID = 1;
     n.guidItem = kTrayGuid;
-    n.uFlags = NIF_TIP | NIF_GUID;
+    n.uFlags = NIF_TIP | NIF_SHOWTIP | NIF_GUID;
     wcsncpy_s(n.szTip, text, _TRUNCATE);
     if (Shell_NotifyIconW(NIM_MODIFY, &n)) {
         g_lastTip = text;
@@ -393,7 +393,7 @@ void AddIcon() {
     n.hWnd = g_window;
     n.uID = 1;
     n.guidItem = kTrayGuid;
-    n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_GUID;
+    n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP | NIF_GUID;
     n.uCallbackMessage = trayorder::kTrayCallbackMessage;
     n.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     wcscpy_s(n.szTip, L"TrayOrder - starting");
